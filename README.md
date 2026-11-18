@@ -60,8 +60,10 @@ The rest of this README is upstream's and describes upstream's builds.
   that song, its album cover shows in the bar and in Now playing, with
   the station's logo in a small badge on its corner. Advert breaks, from
   the station's own advert cue until the next song, are replaced by
-  Spotify's song radio for the last song the station played (its own
-  jingles do not count), crossfading
+  songs from Spotify's song radios for the station's last 20 songs, the
+  newest song's radio first (its own jingles do not count). A break never
+  plays a song the station has aired or an earlier break has played,
+  crossfading
   in and out with the station. The music plays on a private player:
   your queue and Spotify Connect are untouched. It needs local playback
   to be signed in; without it, or when Spotify has neither the song nor

@@ -1,17 +1,21 @@
-//! Music for the live radio's advert breaks: Spotify's song radio for the
-//! song the station played last, played by a private librespot player whose
-//! sound goes into the radio's break mix instead of to an output. The player
-//! is no Connect device and has no queue the interface shows; only the
-//! radio starts and stops it. Without a Spotify session, or without a match
-//! for the station's song, a break is silent.
+//! Music for the live radio's advert breaks: songs from Spotify's song
+//! radios for the station's recent songs, played by a private librespot
+//! player whose sound goes into the radio's break mix instead of to an
+//! output. The player is no Connect device and has no queue the interface
+//! shows; only the radio starts and stops it. Without a Spotify session, or
+//! without a match for any of the station's songs, a break is silent.
 //!
 //! The radio names each song it puts on air ([`BreakMusic::seed`]); a task
-//! on the runtime finds the song on Spotify, resolves its radio, and loads
-//! the first of its songs paused, so a break starts with music at once.
-//! The song it finds also lends the radio its album cover
-//! ([`BreakMusic::cover`]).
+//! on the runtime finds the song on Spotify and resolves its radio. The
+//! break plays the radios of the last 20 songs in turn, the
+//! newest song's first, so the music follows what the station has been
+//! playing lately rather than one song. A song the station aired, or one a
+//! break already played, is never played again (a radio starts with its
+//! own seed, which the station has just played). The first song is loaded
+//! paused, so a break starts with music at once. The song it finds also
+//! lends the radio its album cover ([`BreakMusic::cover`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use librespot_core::{Session, SpotifyUri};
@@ -29,6 +33,13 @@ use crate::backend::Waker;
 
 /// How much decoded music waits for the radio to take it: half a second.
 const FEED_CAPACITY: usize = SAMPLE_RATE as usize * NUM_CHANNELS as usize / 2;
+
+/// How many of the station's latest songs lend the break music their radio.
+const RECENT_RADIOS: usize = 20;
+
+/// How many of the station's songs are remembered so a break never repeats
+/// one: about a day of airplay.
+const AIRED_MEMORY: usize = 300;
 
 /// The song a break's music is chosen by.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +70,127 @@ struct Inner {
     /// The player on the engine's session, while there is one.
     player: Option<Attached>,
     /// The songs to play next, the first of them loaded already.
-    songs: VecDeque<SpotifyUri>,
+    songs: VecDeque<Song>,
+    /// What has been played and what can be, across breaks.
+    history: History,
+}
+
+/// A song a break can play.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Song {
+    uri: SpotifyUri,
+    title: String,
+    artist: String,
+}
+
+impl Song {
+    /// The song by name, so another release of it counts as the same song.
+    fn key(&self) -> String {
+        name_key(&self.title, &self.artist)
+    }
+}
+
+/// A song the station put on air, and its match on Spotify once found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Aired {
+    seed: Seed,
+    uri: Option<String>,
+}
+
+impl Aired {
+    fn is(&self, song: &Song) -> bool {
+        if self.uri.as_deref() == Some(song.uri.to_uri().as_str()) {
+            return true;
+        }
+        let artist = song.artist.to_lowercase();
+        let aired_artist = self.seed.artist.to_lowercase();
+        title_key(&self.seed.title) == title_key(&song.title)
+            && !artist.is_empty()
+            && (aired_artist.contains(&artist) || artist.contains(&aired_artist))
+    }
+}
+
+#[derive(Default)]
+struct History {
+    /// The station's songs, the newest first.
+    aired: VecDeque<Aired>,
+    /// The radios of the station's latest songs, the newest first.
+    radios: VecDeque<Vec<Song>>,
+    /// The URIs and name keys of the songs breaks have played.
+    played: HashSet<String>,
+}
+
+impl History {
+    fn air(&mut self, seed: Seed) {
+        if self.aired.front().is_some_and(|aired| aired.seed == seed) {
+            return;
+        }
+        self.aired.push_front(Aired { seed, uri: None });
+        self.aired.truncate(AIRED_MEMORY);
+    }
+
+    /// Spotify matched the aired `seed` to `uri`, and its radio is `radio`.
+    fn add_radio(&mut self, seed: &Seed, uri: Option<String>, radio: Vec<Song>) {
+        if let Some(aired) = self.aired.iter_mut().find(|aired| &aired.seed == seed) {
+            aired.uri = uri;
+        }
+        self.radios.push_front(radio);
+        self.radios.truncate(RECENT_RADIOS);
+    }
+
+    fn play(&mut self, song: &Song) {
+        self.played.insert(song.uri.to_uri());
+        self.played.insert(song.key());
+    }
+
+    fn excluded(&self, song: &Song) -> bool {
+        self.played.contains(&song.uri.to_uri())
+            || self.played.contains(&song.key())
+            || self.aired.iter().any(|aired| aired.is(song))
+    }
+
+    /// The songs the next break plays: the recent radios taken in turn, the
+    /// newest first, each song once, none aired or played already. Once
+    /// breaks have played everything the radios offer, they start over,
+    /// still without the station's own songs.
+    fn songs(&mut self) -> Vec<Song> {
+        let songs = self.unplayed();
+        if songs.is_empty() && !self.played.is_empty() {
+            self.played.clear();
+            return self.unplayed();
+        }
+        songs
+    }
+
+    fn unplayed(&self) -> Vec<Song> {
+        let longest = self.radios.iter().map(Vec::len).max().unwrap_or(0);
+        let mut seen = HashSet::new();
+        let mut songs = Vec::new();
+        for rank in 0..longest {
+            for song in self.radios.iter().filter_map(|radio| radio.get(rank)) {
+                if !self.excluded(song) && seen.insert(song.key()) {
+                    songs.push(song.clone());
+                }
+            }
+        }
+        songs
+    }
+}
+
+/// A song's title without what releases add to it: "Song (Radio Edit)" and
+/// "Song - Remastered 2011" are "song".
+fn title_key(title: &str) -> String {
+    let title = title.to_lowercase();
+    let end = [" - ", " (", " ["]
+        .iter()
+        .filter_map(|cut| title.find(cut))
+        .min()
+        .unwrap_or(title.len());
+    title[..end].trim().to_string()
+}
+
+fn name_key(title: &str, artist: &str) -> String {
+    format!("{}\u{1f}{}", title_key(title), artist.to_lowercase())
 }
 
 struct Attached {
@@ -150,6 +281,7 @@ impl BreakMusic {
 
     /// The radio put `seed` on air: choose the next break's music by it.
     pub fn seed(&self, seed: Seed) {
+        self.inner().history.air(seed.clone());
         self.seeds.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&seed);
             *current = Some(seed);
@@ -171,12 +303,19 @@ impl BreakMusic {
         *self.cover.lock().unwrap_or_else(PoisonError::into_inner) = Some((seed.clone(), cover));
     }
 
-    /// Plays the next break with `songs`. A song already playing through a
-    /// break plays on, and these follow it.
-    fn prepare(&self, songs: Vec<SpotifyUri>) {
+    /// Chooses the next break's songs again, after the station aired a song
+    /// and Spotify matched it to `uri` with `radio`, or found nothing for it
+    /// (`None`). A song already playing through a break plays on, and the
+    /// new songs follow it.
+    fn prepare(&self, seed: &Seed, found: Option<(Option<String>, Vec<Song>)>) {
         let mut inner = self.inner();
-        inner.songs = songs.into();
+        if let Some((uri, radio)) = found {
+            inner.history.add_radio(seed, uri, radio);
+        }
+        let songs = inner.history.songs();
         let playing = self.feed.is_open() && inner.player.as_ref().is_some_and(|p| p.loaded);
+        let current = playing.then(|| inner.songs.front().cloned()).flatten();
+        inner.songs = current.into_iter().chain(songs).collect();
         if !playing {
             inner.load_first(self.feed.is_open());
         }
@@ -200,10 +339,14 @@ impl BreakMusic {
     pub fn start(&self) {
         self.feed.open();
         // With no song loaded yet, the songs start as they are found.
-        if let Some(attached) = &self.inner().player
+        let mut inner = self.inner();
+        if let Some(attached) = &inner.player
             && attached.loaded
         {
             attached.player.play();
+            if let Some(song) = inner.songs.front().cloned() {
+                inner.history.play(&song);
+            }
         }
     }
 
@@ -251,23 +394,29 @@ impl BreakMusic {
                     waker.wake();
                 }
             };
-            match similar_songs(&api, &session, &seed, on_spotify).await {
-                Ok(songs) => {
+            let found = match similar_songs(&api, &session, &seed, on_spotify).await {
+                Ok(found) => {
                     log::info!(
                         "break music: {} songs like {} by {}",
-                        songs.len(),
+                        found.1.len(),
                         seed.title,
                         seed.artist
                     );
-                    if let Some(music) = music.upgrade() {
-                        music.prepare(songs);
-                    }
+                    Some(found)
                 }
-                Err(error) => log::info!(
-                    "break music: nothing like {} by {}: {error:#}",
-                    seed.title,
-                    seed.artist
-                ),
+                Err(error) => {
+                    log::info!(
+                        "break music: nothing like {} by {}: {error:#}",
+                        seed.title,
+                        seed.artist
+                    );
+                    None
+                }
+            };
+            // Without a radio of its own, the song still leaves the others'
+            // songs to choose from, without itself.
+            if let Some(music) = music.upgrade() {
+                music.prepare(&seed, found);
             }
         }
     }
@@ -281,8 +430,11 @@ impl Inner {
         };
         match self.songs.front() {
             Some(song) => {
-                attached.player.load(song.clone(), play, 0);
+                attached.player.load(song.uri.clone(), play, 0);
                 attached.loaded = true;
+                if play {
+                    self.history.play(song);
+                }
             }
             None => {
                 attached.player.stop();
@@ -292,15 +444,15 @@ impl Inner {
     }
 }
 
-/// The songs of Spotify's radio for the station's song, or for its artist
-/// when Spotify does not have the song. The song's cover goes to `on_spotify`
-/// as soon as the song is found.
+/// The station's song on Spotify, when found, and the songs of Spotify's
+/// radio for it, or for its artist when Spotify does not have the song. The
+/// song's cover goes to `on_spotify` as soon as the song is found.
 async fn similar_songs(
     api: &ApiGateway,
     session: &Session,
     seed: &Seed,
     on_spotify: impl FnOnce(Cover),
-) -> anyhow::Result<Vec<SpotifyUri>> {
+) -> anyhow::Result<(Option<String>, Vec<Song>)> {
     let client = api.client_for(Operation::CatalogSearch).await?;
     let query = format!("track:{} artist:{}", seed.title, seed.artist);
     let found = client.search(&query, &["track"]).await?;
@@ -313,7 +465,8 @@ async fn similar_songs(
             art_small: track.image(64).map(str::to_string),
         });
     }
-    let mut radio_seed = track.map(|track| track.uri);
+    let found_uri = track.map(|track| track.uri);
+    let mut radio_seed = found_uri.clone();
     if radio_seed.is_none() {
         let found = client.search(&seed.artist, &["artist"]).await?;
         radio_seed = found
@@ -325,13 +478,24 @@ async fn similar_songs(
         .as_deref()
         .and_then(crate::util::station_uri)
         .ok_or_else(|| anyhow::anyhow!("Spotify has neither the song nor the artist"))?;
-    let songs: Vec<SpotifyUri> = crate::session_reads::station(session, &station)
+    let songs: Vec<Song> = crate::session_reads::station(session, &station)
         .await?
-        .iter()
-        .filter_map(|track| SpotifyUri::from_uri(&track.uri).ok())
+        .into_iter()
+        .filter_map(|track| {
+            Some(Song {
+                uri: SpotifyUri::from_uri(&track.uri).ok()?,
+                artist: track
+                    .artists
+                    .into_iter()
+                    .next()
+                    .map(|artist| artist.name)
+                    .unwrap_or_default(),
+                title: track.name,
+            })
+        })
         .collect();
     anyhow::ensure!(!songs.is_empty(), "{station} has no playable songs");
-    Ok(songs)
+    Ok((found_uri, songs))
 }
 
 /// Decoded music on its way from the player's thread to the radio's.
@@ -459,6 +623,115 @@ mod tests {
         assert!(!writer.is_finished());
         music.stop();
         writer.join().unwrap();
+    }
+
+    fn song(id: char, title: &str, artist: &str) -> Song {
+        Song {
+            uri: SpotifyUri::from_uri(&format!("spotify:track:{:0>22}", id)).unwrap(),
+            title: title.into(),
+            artist: artist.into(),
+        }
+    }
+
+    fn seed(title: &str, artist: &str) -> Seed {
+        Seed {
+            artist: artist.into(),
+            title: title.into(),
+        }
+    }
+
+    fn titles(songs: &[Song]) -> Vec<&str> {
+        songs.iter().map(|song| song.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_break_never_starts_with_the_song_the_station_just_played() {
+        let mut history = History::default();
+        let aired = seed("All I Want", "Astrid Suryanto");
+        history.air(aired.clone());
+        let own = song('a', "All I Want", "Astrid Suryanto");
+        history.add_radio(
+            &aired,
+            Some(own.uri.to_uri()),
+            vec![own, song('b', "Other", "Someone")],
+        );
+        assert_eq!(titles(&history.songs()), ["Other"]);
+    }
+
+    #[test]
+    fn the_recent_songs_radios_take_turns_the_newest_first() {
+        let mut history = History::default();
+        for (aired, radio) in [
+            (
+                "Old",
+                vec![song('a', "Old 1", "X"), song('b', "Old 2", "X")],
+            ),
+            (
+                "New",
+                vec![song('c', "New 1", "Y"), song('d', "New 2", "Y")],
+            ),
+        ] {
+            let aired = seed(aired, "Z");
+            history.air(aired.clone());
+            history.add_radio(&aired, None, radio);
+        }
+        assert_eq!(
+            titles(&history.songs()),
+            ["New 1", "Old 1", "New 2", "Old 2"]
+        );
+    }
+
+    #[test]
+    fn only_the_latest_radios_choose_the_music() {
+        let mut history = History::default();
+        for n in 0..=RECENT_RADIOS {
+            let aired = seed(&format!("Aired {n}"), "Z");
+            history.air(aired.clone());
+            let id = char::from_digit(n as u32 % 36, 36).unwrap();
+            history.add_radio(&aired, None, vec![song(id, &format!("Like {n}"), "Y")]);
+        }
+        let songs = history.songs();
+        assert_eq!(songs.len(), RECENT_RADIOS);
+        assert!(!titles(&songs).contains(&"Like 0"));
+    }
+
+    #[test]
+    fn neither_a_played_song_nor_one_the_station_aired_plays_again() {
+        let mut history = History::default();
+        let first = seed("First", "Z");
+        history.air(first.clone());
+        let played = song('a', "Played", "X");
+        history.add_radio(
+            &first,
+            None,
+            vec![played.clone(), song('b', "Later Hit (Radio Edit)", "Band")],
+        );
+        history.play(&played);
+        // The station then airs a song the radio offered, as another release.
+        history.air(seed("Later Hit", "Band & Friend"));
+        let second = seed("Second", "Z");
+        history.air(second.clone());
+        history.add_radio(
+            &second,
+            None,
+            vec![
+                song('c', "Played - Remastered", "X"),
+                song('d', "Fresh", "W"),
+            ],
+        );
+        assert_eq!(titles(&history.songs()), ["Fresh"]);
+    }
+
+    #[test]
+    fn breaks_start_over_once_everything_has_played_but_skip_aired_songs() {
+        let mut history = History::default();
+        let aired = seed("Aired", "Z");
+        history.air(aired.clone());
+        let own = song('a', "Aired", "Z");
+        let other = song('b', "Other", "Y");
+        history.add_radio(&aired, None, vec![own, other.clone()]);
+        history.play(&other);
+        assert_eq!(titles(&history.songs()), ["Other"]);
     }
 
     #[test]

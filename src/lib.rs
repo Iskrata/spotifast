@@ -35,6 +35,8 @@ pub mod mac_menu;
 #[cfg(target_os = "macos")]
 pub mod mac_notch;
 #[cfg(target_os = "macos")]
+pub mod mac_shazam;
+#[cfg(target_os = "macos")]
 pub mod mac_touchbar_crash_guard;
 pub mod made_for_you;
 pub mod milkdrop;
@@ -55,6 +57,7 @@ pub mod settings;
 pub mod single_instance;
 pub mod sink;
 pub mod skin;
+pub mod song_id;
 pub mod sonos;
 pub mod system_fonts;
 pub mod theme;

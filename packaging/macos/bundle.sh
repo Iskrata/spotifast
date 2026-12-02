@@ -6,6 +6,14 @@
 # Set CODESIGN_IDENTITY to sign with a Developer ID; the default is an ad-hoc
 # signature, which arm64 requires before the app will launch at all.
 #
+# Set PROVISIONING_PROFILE as well to a Developer ID provisioning profile for
+# the app's identifier, from a team whose App ID has the ShazamKit service:
+# the profile is embedded and its team and application identifiers signed in,
+# so live radio can name the songs a station leaves unannounced
+# (src/mac_shazam.rs). macOS kills an app signed with those identifiers that
+# carries no matching profile, so without one the app is signed without them
+# and simply cannot recognise songs.
+#
 # The .icns is generated here from the committed 1024px PNG, because iconutil
 # only exists on macOS. Set ICON_PNG to another 1024px PNG to use it instead.
 # The Info.plist template lives next to this script.
@@ -46,7 +54,24 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/spotifast.icns"
 
 # arm64 refuses to launch an unsigned bundle, so sign one way or another.
-if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+if [ -n "${CODESIGN_IDENTITY:-}" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
+    profile="$(mktemp -d)"
+    security cms -D -i "$PROVISIONING_PROFILE" > "$profile/profile.plist"
+    granted() { /usr/libexec/PlistBuddy -c "Print :Entitlements:$1" "$profile/profile.plist"; }
+    application="$(granted com.apple.application-identifier)"
+    if [ "${application#*.}" != "$identifier" ]; then
+        echo "$PROVISIONING_PROFILE is for $application, not $identifier" >&2
+        exit 1
+    fi
+    # PlistBuddy, not plutil: plutil reads the dots in these keys as a path.
+    entitle() { /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$profile/entitlements.plist" >/dev/null; }
+    entitle com.apple.application-identifier "$application"
+    entitle com.apple.developer.team-identifier "$(granted com.apple.developer.team-identifier)"
+    cp "$PROVISIONING_PROFILE" "$app/Contents/embedded.provisionprofile"
+    codesign --force --timestamp --options runtime \
+        --entitlements "$profile/entitlements.plist" --sign "$CODESIGN_IDENTITY" "$app"
+    rm -rf "$profile"
+elif [ -n "${CODESIGN_IDENTITY:-}" ]; then
     codesign --force --timestamp --options runtime \
         --sign "$CODESIGN_IDENTITY" "$app"
 else

@@ -59,6 +59,18 @@ Spotifast connects only to the services below.
   local file, the file itself has lyrics for the song, Spotifast sends its
   artist, title, album and length to [lrclib.net](https://lrclib.net).
   Nothing identifying you is included.
+- **Triton Digital.** While the Radio Nova live radio plays, its stream,
+  its cues (the song on air and each advert break) and the song on air when
+  it connects come from Triton Digital's streamtheworld.com and
+  np.tritondigital.com servers. Each connection carries a random id that
+  ties the cues to the stream. Nothing identifying you is included.
+- **Apple (macOS).** While the live radio plays and the station names no
+  song still on air, Spotifast sends Apple's Shazam service a signature of
+  the last ten seconds of the station's sound, computed on your Mac, to
+  learn the song. The sound itself is not sent, nor anything about you
+  beyond what Apple's ShazamKit includes with every request. Apple's
+  [privacy policy](https://www.apple.com/legal/privacy/) applies. Only a
+  build signed for ShazamKit makes these requests.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
   first opening of MilkDrop, also fetch files from GitHub. No Spotify data is

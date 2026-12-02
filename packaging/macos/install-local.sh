@@ -22,6 +22,13 @@ if [ -z "$CODESIGN_IDENTITY" ]; then
     exit 1
 fi
 export CODESIGN_IDENTITY
+# The ShazamKit profile for naming unannounced radio songs, kept out of the
+# repository; without it the app is built as before and cannot.
+if [ -z "${PROVISIONING_PROFILE:-}" ] &&
+    [ -f "$HOME/Library/Developer/Spotifast/Spotifast_Developer_ID.provisionprofile" ]; then
+    PROVISIONING_PROFILE="$HOME/Library/Developer/Spotifast/Spotifast_Developer_ID.provisionprofile"
+fi
+export PROVISIONING_PROFILE="${PROVISIONING_PROFILE:-}"
 # A personal icon for this Mac's build, kept out of the repository.
 if [ -z "${ICON_PNG:-}" ] && [ -f packaging/macos/local-icon.png ]; then
     export ICON_PNG="$root/packaging/macos/local-icon.png"
@@ -39,6 +46,12 @@ staging="$root/.cache/install-local"
 rm -rf "$staging"
 mkdir -p "$staging"
 bash packaging/macos/bundle.sh target/release/spotifast "$staging/Spotifast.app" "$version"
+# macOS kills a bundle whose signed identifiers its profile does not grant:
+# launch the new one before it replaces the installed app.
+if ! "$staging/Spotifast.app/Contents/MacOS/Spotifast" --version >/dev/null; then
+    echo "The new Spotifast.app does not launch; /Applications is unchanged." >&2
+    exit 1
+fi
 
 osascript -e 'quit app "Spotifast"' 2>/dev/null || true
 while pgrep -f 'Spotifast.app/Contents/MacOS/Spotifast' >/dev/null; do sleep 1; done

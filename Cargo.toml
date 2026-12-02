@@ -218,6 +218,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # NSRunLoop has the delayed perform that minimizes the window
 # (src/window.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSDate", "NSObjCRuntime", "NSRunLoop", "NSString", "NSThread", "NSDictionary", "NSAttributedString", "NSData"] }
+# ShazamKit names the song a live station plays without announcing it
+# (src/mac_shazam.rs); AVFAudio carries the station's audio to it.
+objc2-shazam-kit = { version = "0.3", default-features = false, features = ["std", "SHError", "SHMatch", "SHMatchedMediaItem", "SHMediaItem", "SHSession", "SHSignature", "SHSignatureGenerator", "objc2-avf-audio"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }

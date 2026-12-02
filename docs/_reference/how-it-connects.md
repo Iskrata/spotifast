@@ -289,7 +289,18 @@ out, or a reconnection that gives up stops it.
   as it starts, and each advert break) from Triton Digital's
   streamtheworld.com servers, and the song on air when it connects from
   np.tritondigital.com, all over HTTPS. Each connection carries a random id
-  that ties the cues to the stream. Nothing about you is sent. It also checks
+  that ties the cues to the stream. Nothing about you is sent. On macOS,
+  while no cue names a song still on air (a presenter's show, the station's
+  jingle, a cue long over), the radio asks Apple's ShazamKit what plays: it
+  computes a signature of the last ten seconds of the station's sound on
+  this Mac and sends that signature, about 2.5 KB and not the sound, to
+  Apple's Shazam service: a minute after a match, and after a miss 30
+  seconds, then twice as long after each further miss, up to five minutes.
+  ShazamKit makes that
+  request itself, so it does not follow the Proxy setting. Only a build
+  signed with a provisioning profile for a ShazamKit App ID may ask
+  (`packaging/macos/bundle.sh`); any other build asks once, is refused, and
+  stops. It also checks
   api.github.com once a day for updates. This fork reads the releases of
   Iskrata/spotifast, not crmne/spotifast. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
@@ -750,8 +761,10 @@ The mode selects the protocol. Host and port are separate fields.
 These settings apply to Spotifast's requests. The external browser used
 for Spotify approval keeps its own network and proxy settings.
 
-The Web API, artwork, lyrics, update checks and downloads, and MilkDrop preset
-downloads follow that mode. Update downloads retain their release-host redirect
+The Web API, artwork, lyrics, update checks and downloads, MilkDrop preset
+downloads, and the live radio's stream and cues follow that mode. ShazamKit's
+song recognition for the live radio (macOS) does not: Apple's framework
+makes that request itself. Update downloads retain their release-host redirect
 restrictions and checksum verification. Local receivers on the LAN are never sent through a proxy.
 
 Local playback can only use an unauthenticated, plaintext HTTP proxy: that is

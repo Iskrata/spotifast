@@ -88,6 +88,9 @@ const CUE_TIMEOUT: Duration = Duration::from_secs(600);
 /// (up to ten seconds on air): a song over for longer has given way to a
 /// break.
 const SEGUE: Duration = Duration::from_secs(20);
+/// Longer than most songs: how long a song cue that gives no length names
+/// the song on air.
+const MAX_SONG: Duration = Duration::from_secs(8 * 60);
 /// Longer than any advert break: a break whose closing cue went missing
 /// hands back to the station.
 const MAX_AD_BREAK: Duration = Duration::from_secs(8 * 60);
@@ -316,6 +319,23 @@ impl LiveRadio {
             state: Arc::clone(&self.state),
             break_music: Arc::clone(&self.output.break_music),
             waker: self.waker.clone(),
+            ear: None,
+            last_song: Arc::default(),
+        };
+        let radio = match crate::song_id::recognizer() {
+            Some(recognizer) => {
+                let ear = Arc::new(crate::song_id::Ear::new(SAMPLE_RATE));
+                let radio = Radio {
+                    ear: Some(Arc::clone(&ear)),
+                    ..radio
+                };
+                let shower = radio.clone();
+                crate::song_id::listen(recognizer, ear, Arc::clone(&radio.stop), move |shown| {
+                    shower.show_recognised(shown);
+                });
+                radio
+            }
+            None => radio,
         };
         let output = self.output();
         thread::Builder::new()
@@ -404,10 +424,16 @@ enum Cue {
 }
 
 /// Cues waiting for the audio they mark to be heard, by their place in the
-/// stream in milliseconds.
-type Pending = Arc<Mutex<VecDeque<(u64, Cue)>>>;
+/// stream in milliseconds, each with when it went on air and for how long
+/// (`Aired`).
+type Pending = Arc<Mutex<VecDeque<(u64, Cue, Aired)>>>;
+
+/// When a cue went on air, in Unix milliseconds, and how long it lasts in
+/// milliseconds, if the cue says.
+type Aired = Option<(u64, u64)>;
 
 /// One play of the radio, owned by its stream thread.
+#[derive(Clone)]
 struct Radio {
     station: &'static Station,
     stream_http: reqwest::blocking::Client,
@@ -416,6 +442,12 @@ struct Radio {
     state: Arc<Mutex<RadioState>>,
     break_music: Arc<crate::break_music::BreakMusic>,
     waker: Waker,
+    /// Listens for the song when the station names none, where the
+    /// platform can recognise songs (`crate::song_id`).
+    ear: Option<Arc<crate::song_id::Ear>>,
+    /// The last song cue and when it went on air: the station announces a
+    /// song again as it ends, with a later start.
+    last_song: Arc<Mutex<Option<(Cue, u64)>>>,
 }
 
 impl Radio {
@@ -444,13 +476,72 @@ impl Radio {
         }
     }
 
-    /// Shows what `cue` puts on air.
-    fn apply(&self, cue: Cue) {
+    /// Shows what `cue` puts on air, and until when it names the song.
+    fn apply(&self, cue: Cue, aired: Aired) {
+        self.announce(&cue, aired);
         self.update(|state| {
             state.ad_break = cue == Cue::Advert;
             if let Cue::Song { artist, title } = cue {
                 state.artist = artist;
                 state.song = title;
+            }
+        });
+    }
+
+    /// Tells the ear until when a station cue names the song on air: a song
+    /// until shortly after its end, a cue without a length until any
+    /// song's end, and the station's own jingle or a break never. The cue
+    /// that repeats a song as it ends names it only until shortly after.
+    fn announce(&self, cue: &Cue, aired: Aired) {
+        let Some(ear) = &self.ear else {
+            return;
+        };
+        let names_song = matches!(cue, Cue::Song { artist, title } if self.station.seed(artist, title).is_some());
+        let mut last_song = self
+            .last_song
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ended = aired.is_some_and(|(start_ms, _)| {
+            last_song
+                .as_ref()
+                .is_some_and(|(last, last_start)| last == cue && *last_start != start_ms)
+        });
+        *last_song = match (cue, aired) {
+            (Cue::Song { .. }, Some((start_ms, _))) => Some((cue.clone(), start_ms)),
+            _ => None,
+        };
+        let until = match aired {
+            _ if !names_song => 0,
+            Some((start_ms, _)) if ended => start_ms,
+            Some((start_ms, length_ms)) => start_ms.saturating_add(length_ms),
+            None => unix_ms() + MAX_SONG.as_millis() as u64,
+        };
+        ear.announce(until.saturating_add(SEGUE.as_millis() as u64));
+    }
+
+    /// Shows the song the ear recognised, unless a station cue named one
+    /// or a break began since it listened.
+    fn show_recognised(&self, shown: crate::song_id::Shown) {
+        let announced = self
+            .ear
+            .as_ref()
+            .is_some_and(|ear| !ear.unannounced(unix_ms()));
+        if announced {
+            return;
+        }
+        self.update(|state| {
+            if state.ad_break {
+                return;
+            }
+            match shown {
+                crate::song_id::Shown::Song(song) => {
+                    state.artist = song.artist;
+                    state.song = song.title;
+                }
+                crate::song_id::Shown::Nothing => {
+                    state.artist.clear();
+                    state.song.clear();
+                }
             }
         });
     }
@@ -492,6 +583,10 @@ impl Radio {
         // The cues come from the server the stream landed on, for this id.
         let mut cues_url = response.url().clone();
         cues_url.set_path(&format!("/{}_SBM", self.station.mount));
+        if let Some(ear) = &self.ear {
+            ear.forget();
+            ear.announce(0);
+        }
         let pending = Pending::default();
         let connection = Arc::new(AtomicBool::new(false));
         let _closing = SetOnDrop(Arc::clone(&connection));
@@ -551,7 +646,7 @@ impl Radio {
             buffer.copy_interleaved_ref(decoded);
             let mut samples = stereo.convert(buffer.samples(), spec.channels.count(), spec.rate);
             // A cue applies to the sound at its place: this packet's start.
-            for cue in due(&pending, decoded_ms as u64) {
+            for (cue, aired) in due(&pending, decoded_ms as u64) {
                 let advert = cue == Cue::Advert;
                 if advert != break_since.is_some() {
                     log::info!(
@@ -560,7 +655,10 @@ impl Radio {
                     );
                     break_since = advert.then(Instant::now);
                 }
-                self.apply(cue);
+                if advert && let Some(ear) = &self.ear {
+                    ear.forget();
+                }
+                self.apply(cue, aired);
             }
             if break_since.is_some_and(|since| since.elapsed() > MAX_AD_BREAK) {
                 log::warn!("live radio: no cue ended the advert break; back to the station");
@@ -569,6 +667,13 @@ impl Radio {
             }
             decoded_ms += buffer.samples().len() as f64 * 1000.0
                 / (f64::from(spec.rate.max(1)) * spec.channels.count().max(1) as f64);
+            // The ear hears the station alone: never the adverts, nor the
+            // music that plays over them.
+            if break_since.is_none()
+                && let Some(ear) = &self.ear
+            {
+                ear.hear(&samples);
+            }
             mix.mix(&mut samples, break_since.is_some());
             if samples.is_empty() {
                 continue;
@@ -596,6 +701,7 @@ impl Radio {
             Arc::clone(&self.break_music),
             self.waker.clone(),
         );
+        let announcer = self.clone();
         let spawned = thread::Builder::new()
             .name("live-radio-cues".into())
             .spawn(move || {
@@ -611,9 +717,10 @@ impl Radio {
                         pending
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .push_back((0, Cue::Advert));
+                            .push_back((0, Cue::Advert, None));
                         repeated = Some(on_air.song.clone());
                     }
+                    announcer.announce(&on_air.song, on_air.aired);
                     if show_on_air(&state, station, &music, on_air.song) {
                         waker.wake();
                     }
@@ -669,12 +776,12 @@ impl Drop for SetOnDrop {
 }
 
 /// Takes the cues whose place in the stream has been reached, in order.
-fn due(pending: &Mutex<VecDeque<(u64, Cue)>>, heard_ms: u64) -> Vec<Cue> {
+fn due(pending: &Mutex<VecDeque<(u64, Cue, Aired)>>, heard_ms: u64) -> Vec<(Cue, Aired)> {
     let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
     let mut due = Vec::new();
-    while pending.front().is_some_and(|(at, _)| *at <= heard_ms) {
-        if let Some((_, cue)) = pending.pop_front() {
-            due.push(cue);
+    while pending.front().is_some_and(|(at, _, _)| *at <= heard_ms) {
+        if let Some((_, cue, aired)) = pending.pop_front() {
+            due.push((cue, aired));
         }
     }
     due
@@ -720,12 +827,13 @@ struct CueParameters {
     cue_time_duration: String,
 }
 
-/// The cue an event announces, with its place in the stream. A cue over
+/// The cue an event announces, with its place in the stream and when it
+/// went on air for how long. A cue over
 /// for longer than any break says nothing of what is on air: the sideband
 /// opens by replaying the station's last cue, however old (1 December
 /// 2026: a 40 second jingle from three hours before, through a show the
 /// station does not announce).
-fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue)> {
+fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue, Aired)> {
     let event: CueEvent = serde_json::from_str(data).ok()?;
     if event.kind != "onCuePoint" {
         return None;
@@ -737,8 +845,12 @@ fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue)> {
         .trim()
         .parse::<f64>()
         .map(|seconds| (seconds * 1000.0) as u64);
-    if let (Ok(start_ms), Ok(length_ms)) = (start_ms, length_ms)
-        && long_over(start_ms.saturating_add(length_ms), now_ms)
+    let aired = match (start_ms, length_ms) {
+        (Ok(start_ms), Ok(length_ms)) => Some((start_ms, length_ms)),
+        _ => None,
+    };
+    if aired
+        .is_some_and(|(start_ms, length_ms)| long_over(start_ms.saturating_add(length_ms), now_ms))
     {
         log::debug!(
             "live radio: skipped a cue long over: {:?}",
@@ -754,7 +866,7 @@ fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue)> {
         },
         _ => return None,
     };
-    Some((event.timestamp, cue))
+    Some((event.timestamp, cue, aired))
 }
 
 /// Reads server-sent events from `url` until the connection ends. The
@@ -762,7 +874,7 @@ fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue)> {
 fn read_cues(
     http: &reqwest::blocking::Client,
     url: &reqwest::Url,
-    pending: &Mutex<VecDeque<(u64, Cue)>>,
+    pending: &Mutex<VecDeque<(u64, Cue, Aired)>>,
     closed: &dyn Fn() -> bool,
     repeated: &mut Option<Cue>,
 ) -> Result<(), String> {
@@ -805,6 +917,9 @@ struct OnAir {
     /// That song is over and no other has started: the radio joined an
     /// advert break, whose own cue went out before it connected.
     between_songs: bool,
+    /// When that announcement went on air and how long the song lasts: no
+    /// longer than that if it announced the song's end, or no length known.
+    aired: Aired,
 }
 
 /// One announcement of Triton's now-playing answer.
@@ -831,7 +946,7 @@ fn now_playing(http: &reqwest::blocking::Client, mount: &str) -> Option<OnAir> {
 }
 
 /// The time now, in Unix milliseconds, as Triton stamps its cues.
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -882,6 +997,11 @@ fn on_air(body: &str, now_ms: u64) -> Option<OnAir> {
     Some(OnAir {
         between_songs: since > SEGUE.as_millis() as u64 && (ended || overran),
         song: latest.song,
+        aired: match (ended, latest.length_ms) {
+            (true, _) => Some((latest.start_ms, 0)),
+            (false, u64::MAX) => None,
+            (false, length_ms) => Some((latest.start_ms, length_ms)),
+        },
     })
 }
 
@@ -1025,7 +1145,10 @@ mod tests {
 
     #[test]
     fn sideband_cues_name_songs_and_adverts_at_their_place_in_the_stream() {
-        assert_eq!(parse_cue(ADVERT, AIRED), Some((2_043_658, Cue::Advert)));
+        assert_eq!(
+            parse_cue(ADVERT, AIRED),
+            Some((2_043_658, Cue::Advert, Some((1_792_145_907_857, 4_963))))
+        );
         assert_eq!(
             parse_cue(SONG, AIRED),
             Some((
@@ -1033,7 +1156,8 @@ mod tests {
                 Cue::Song {
                     artist: "Chus & Ceballos, Astrid Suryanto".into(),
                     title: "All I Want".into(),
-                }
+                },
+                Some((1_792_145_484_562, 227_317)),
             ))
         );
         assert_eq!(
@@ -1056,7 +1180,7 @@ mod tests {
         // Inside a break's length after its end, it is still news.
         assert_eq!(
             parse_cue(REPLAYED_JINGLE, start + 40_729 + 7 * 60_000),
-            Some((0, jingle))
+            Some((0, jingle, Some((1_796_148_296_352, 40_728))))
         );
         // A cue without its times is taken as it comes.
         assert!(parse_cue(
@@ -1070,17 +1194,18 @@ mod tests {
     fn a_cue_waits_until_its_sound_is_heard() {
         let pending = Pending::default();
         pending.lock().unwrap().extend([
-            (1_000, Cue::Advert),
+            (1_000, Cue::Advert, None),
             (
                 5_000,
                 Cue::Song {
                     artist: String::new(),
                     title: "Next".into(),
                 },
+                Some((5_000, 4_000)),
             ),
         ]);
         assert!(due(&pending, 999).is_empty());
-        assert_eq!(due(&pending, 1_000), vec![Cue::Advert]);
+        assert_eq!(due(&pending, 1_000), vec![(Cue::Advert, None)]);
         assert!(due(&pending, 4_999).is_empty());
         assert_eq!(due(&pending, 9_000).len(), 1);
         assert!(pending.lock().unwrap().is_empty());
@@ -1097,11 +1222,13 @@ mod tests {
             state: Arc::clone(&state),
             break_music: Arc::default(),
             waker: Waker::default(),
+            ear: None,
+            last_song: Arc::default(),
         };
-        radio.apply(Cue::Advert);
+        radio.apply(Cue::Advert, None);
         assert!(state.lock().unwrap().ad_break);
         assert_eq!(radio.break_music.seeded(), None);
-        radio.apply(parse_cue(SONG, AIRED).unwrap().1);
+        radio.apply(parse_cue(SONG, AIRED).unwrap().1, None);
         let state = state.lock().unwrap();
         assert!(!state.ad_break);
         assert_eq!(state.song, "All I Want");
@@ -1114,15 +1241,88 @@ mod tests {
             "the next break's music follows the song on air"
         );
         drop(state);
-        radio.apply(Cue::Song {
-            artist: "Radio NOVA".into(),
-            title: "Just listen!".into(),
-        });
+        radio.apply(
+            Cue::Song {
+                artist: "Radio NOVA".into(),
+                title: "Just listen!".into(),
+            },
+            None,
+        );
         assert_eq!(
             radio.break_music.seeded().map(|seed| seed.title),
             Some("All I Want".into()),
             "a jingle leaves the music chosen by the last song"
         );
+    }
+
+    #[test]
+    fn a_recognised_song_shows_only_while_the_station_names_none() {
+        use crate::song_id::{Ear, Shown, Song};
+        let state = Arc::new(Mutex::new(RadioState::default()));
+        let ear = Arc::new(Ear::new(SAMPLE_RATE));
+        let radio = Radio {
+            station: &RADIO_NOVA,
+            stream_http: reqwest::blocking::Client::new(),
+            cue_http: reqwest::blocking::Client::new(),
+            stop: Arc::default(),
+            state: Arc::clone(&state),
+            break_music: Arc::default(),
+            waker: Waker::default(),
+            ear: Some(Arc::clone(&ear)),
+            last_song: Arc::default(),
+        };
+        let recognised = || {
+            Shown::Song(Song {
+                artist: "Joe Goddard".into(),
+                title: "Music Is the Answer".into(),
+            })
+        };
+        let now = unix_ms();
+        let song = |title: &str| Cue::Song {
+            artist: "Phonique".into(),
+            title: title.into(),
+        };
+        // The station names a song still on air: it wins.
+        radio.apply(song("Feel What You Want"), Some((now - 60_000, 120_000)));
+        assert!(!ear.unannounced(now));
+        radio.show_recognised(recognised());
+        assert_eq!(state.lock().unwrap().song, "Feel What You Want");
+        // Its own jingle names no song: the ear's song shows.
+        radio.apply(
+            Cue::Song {
+                artist: "Radio NOVA".into(),
+                title: "Just listen!".into(),
+            },
+            Some((now, 40_000)),
+        );
+        assert!(ear.unannounced(now));
+        radio.show_recognised(recognised());
+        assert_eq!(state.lock().unwrap().song, "Music Is the Answer");
+        assert_eq!(
+            radio.break_music.seeded().map(|seed| seed.title),
+            Some("Music Is the Answer".into()),
+            "a recognised song chooses the break music too"
+        );
+        // A song over for longer than the pause between songs is no news.
+        let start = now - 2 * SEGUE.as_millis() as u64;
+        radio.apply(song("Time"), Some((start, SEGUE.as_millis() as u64 - 1)));
+        assert!(ear.unannounced(now));
+        // Nor is a song the station announces again as it ends, though its
+        // length would hold for minutes yet.
+        radio.apply(song("Paradise"), Some((now - 120_000, 350_368)));
+        assert!(!ear.unannounced(now));
+        radio.apply(song("Paradise"), Some((now - 120_000, 350_368)));
+        assert!(!ear.unannounced(now), "a repeat of the same cue is no end");
+        let ended = now - SEGUE.as_millis() as u64 - 1;
+        radio.apply(song("Paradise"), Some((ended, 350_368)));
+        assert!(ear.unannounced(now));
+        // Through a break the ear's word is not shown.
+        radio.apply(Cue::Advert, None);
+        radio.show_recognised(Shown::Nothing);
+        assert_eq!(state.lock().unwrap().song, "Paradise");
+        radio.update(|state| state.ad_break = false);
+        radio.show_recognised(Shown::Nothing);
+        assert_eq!(state.lock().unwrap().song, "");
     }
 
     /// One second of the station, as a constant level on both channels.
@@ -1523,6 +1723,8 @@ mod tests {
             state: Arc::clone(&state),
             break_music: Arc::default(),
             waker: Waker::default(),
+            ear: None,
+            last_song: Arc::default(),
         };
         let mut sink = Counting {
             samples: 0,
@@ -1532,6 +1734,52 @@ mod tests {
         radio.play_once(&mut sink, &mut started).unwrap();
         assert!(started && radio.stopped());
         assert!(now_playing(&radio.cue_http, RADIO_NOVA.mount).is_some());
+    }
+
+    #[test]
+    #[ignore = "reaches the station over the network"]
+    fn the_ear_hears_ten_seconds_of_the_station_at_spotifys_rate() {
+        struct Timed {
+            samples: usize,
+            stop: Arc<AtomicBool>,
+        }
+        impl Sink for Timed {
+            fn write(
+                &mut self,
+                packet: AudioPacket,
+                _: &mut Converter,
+            ) -> librespot_playback::audio_backend::SinkResult<()> {
+                self.samples += packet.samples().unwrap().len();
+                if self.samples >= 11 * SAMPLE_RATE as usize * NUM_CHANNELS as usize {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+        let http = |timeout| crate::http::build_blocking(&ProxyConfig::System, timeout).unwrap();
+        let ear = Arc::new(crate::song_id::Ear::new(SAMPLE_RATE));
+        let radio = Radio {
+            station: &RADIO_NOVA,
+            stream_http: http(STREAM_TIMEOUT),
+            cue_http: http(CUE_TIMEOUT),
+            stop: Arc::default(),
+            state: Arc::default(),
+            break_music: Arc::default(),
+            waker: Waker::default(),
+            ear: Some(Arc::clone(&ear)),
+            last_song: Arc::default(),
+        };
+        let mut sink = Timed {
+            samples: 0,
+            stop: Arc::clone(&radio.stop),
+        };
+        radio.play_once(&mut sink, &mut false).unwrap();
+        let heard = ear.take_for_test().expect("ten seconds heard");
+        assert_eq!(heard.len(), 10 * SAMPLE_RATE as usize);
+        assert!(
+            heard.iter().any(|sample| sample.abs() > 0.01),
+            "not silence"
+        );
     }
 
     #[test]

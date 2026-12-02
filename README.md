@@ -71,7 +71,13 @@ The rest of this README is upstream's and describes upstream's builds.
   break, after one song has ended and before the next, starts with the
   music too, so a presenter talking between songs then may be covered
   until the next song. A station that has announced nothing for longer
-  than a break is not taken to be in one. Starting the radio
+  than a break is not taken to be in one. When the station names no song
+  (a presenter's show, its own jingle), Spotifast on macOS recognises the
+  song with Apple's ShazamKit from ten seconds of the station's sound and
+  shows that instead; the station's own cue always wins. This needs a
+  build signed with a ShazamKit provisioning profile (see
+  `packaging/macos/bundle.sh`); other builds and platforms show the
+  station's name. Starting the radio
   pauses Spotify; playing anything from Spotify stops it.
 - **Smaller changes.** New profiles start in the dark theme. On macOS there
   is no menu-bar icon: a closed window stays in the Dock, and its icon

@@ -138,7 +138,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     if !editing_text
         && app.dialog.is_none()
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::B))
-        && let Some(now) = app.now_playing().filter(|now| !now.is_episode)
+        && let Some(now) = app.now_playing().filter(crate::app::NowPlaying::likeable)
     {
         actions.push(Action::ToggleSaved(now.uri));
     }

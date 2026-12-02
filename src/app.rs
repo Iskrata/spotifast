@@ -209,11 +209,21 @@ pub struct NowPlaying {
     /// The remembered song from the last session, shown paused before a
     /// first press. Nothing is playing yet.
     pub resuming: bool,
-    /// A live radio stream: no song length, seeking, skipping or saving.
+    /// A live radio stream: no song length, seeking or skipping. Its `uri`
+    /// is the song's Spotify track once Spotify has matched it, so it can
+    /// be liked; the station's own address until then.
     pub live: bool,
     /// A small round picture on the cover's corner: the station's logo
     /// while its song's own cover shows, so the song reads as the radio's.
     pub badge: Option<String>,
+}
+
+impl NowPlaying {
+    /// Whether the song can go to Liked Songs or a playlist: no episode,
+    /// and on the radio only a song Spotify has matched.
+    pub fn likeable(&self) -> bool {
+        !self.is_episode && (!self.live || self.id.is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1971,7 +1981,7 @@ impl App {
     /// Current item for menus, using cached track details when available.
     pub fn now_playing_item(&self) -> Option<PlayableItem> {
         let now = self.now_playing()?;
-        if now.is_episode {
+        if !now.likeable() {
             return None;
         }
         if let Some(track) = now.id.as_deref().and_then(|id| self.track_cache.get(id)) {
@@ -2003,6 +2013,16 @@ impl App {
             .or_else(|| self.requested_track_preview())
             .or_else(|| self.now_playing_live())
             .or_else(|| self.resume_preview());
+        // The radio's song changes outside Spotify's playback, so whether
+        // its match is already liked is asked here, once per song.
+        if let Some(now) = self
+            .frame_now
+            .as_ref()
+            .filter(|now| now.live && now.likeable())
+        {
+            let uri = now.uri.clone();
+            self.request_contains(vec![uri]);
+        }
     }
 
     /// The live radio while it is the playback surface.
@@ -2012,14 +2032,25 @@ impl App {
             return None;
         }
         let station = self.live_radio.station();
-        let (title, subtitle) = state.title_and_byline(station, &gettext(self.locale, "Ad break"));
-        let art = state.art(station, &self.live_radio.break_music());
+        let music = self.live_radio.break_music();
+        let break_song = state.ad_break.then(|| music.playing()).flatten();
+        let (title, subtitle) = state.title_and_byline(
+            station,
+            &gettext(self.locale, "Ad break"),
+            break_song.as_ref(),
+        );
+        let art = state.art(station, &music, break_song.as_ref());
+        let track = state.track(&music, break_song.as_ref());
+        let id = track
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix("spotify:track:"))
+            .map(str::to_string);
         Some(NowPlaying {
             local: true,
             device_name: None,
             device_kind: None,
-            uri: format!("spotifast:live:{}", station.name),
-            id: None,
+            uri: track.unwrap_or_else(|| format!("spotifast:live:{}", station.name)),
+            id,
             title,
             subtitle,
             artists: Vec::new(),
@@ -3881,7 +3912,8 @@ impl App {
         self.lyrics_uri = Some(now.uri.clone());
         self.lyrics_following = true;
         self.lyrics_line_shown = None;
-        if now.is_episode || self.offline {
+        // A live stream has no position to follow the words by.
+        if now.is_episode || now.live || self.offline {
             self.lyrics = Loadable::Loaded(None);
             return;
         }
@@ -4261,7 +4293,7 @@ impl App {
             "play-pause" => self.actions.push(Action::TogglePlay),
             "mute" => self.actions.push(Action::ToggleMute),
             "save-toggle" => {
-                if let Some(now) = self.now_playing().filter(|now| !now.is_episode) {
+                if let Some(now) = self.now_playing().filter(NowPlaying::likeable) {
                     self.actions.push(Action::ToggleSaved(now.uri));
                 }
             }
@@ -4648,9 +4680,10 @@ impl App {
                 ControlCommand::SeekTo(position) => Some(Action::Seek(position)),
                 // Nothing playing is nothing to save, so the verb is a
                 // no-op rather than an error the client has to handle.
-                ControlCommand::ToggleSaved => {
-                    self.now_playing().map(|now| Action::ToggleSaved(now.uri))
-                }
+                ControlCommand::ToggleSaved => self
+                    .now_playing()
+                    .filter(NowPlaying::likeable)
+                    .map(|now| Action::ToggleSaved(now.uri)),
                 ControlCommand::PlayUri(uri) => Some(Action::PlayContext {
                     uri,
                     offset_uri: None,
@@ -13433,7 +13466,8 @@ impl App {
     fn save_session(&mut self) {
         self.session_dirty = false;
         self.last_session_save = Instant::now();
-        if let Some(now) = self.now_playing() {
+        // The radio is no place to resume Spotify from.
+        if let Some(now) = self.now_playing().filter(|now| !now.live) {
             self.resume_context = self.playing_context_uri();
             self.resume_track = Some(now.uri.clone());
             self.resume_position_ms = now.position_ms;
@@ -29280,17 +29314,16 @@ mod tests {
     /// The live radio is the playback surface while it is on: the bar shows
     /// it, Play pauses it, skips and seeks do nothing, the volume is its own,
     /// and playing anything from Spotify leaves it.
-    #[test]
-    fn the_live_radio_owns_playback_until_spotify_plays() {
+    /// An app with a station that never connects, its radio not yet on.
+    fn offline_radio_app(ctx: &egui::Context) -> App {
         static OFFLINE: crate::live_radio::Station = crate::live_radio::Station {
             name: "Test FM",
             mount: "TEST_FM",
             directory: "http://127.0.0.1:9/",
             logo: "https://example.invalid/logo.png",
         };
-        let ctx = egui::Context::default();
         let mut app = headless_app();
-        app.attach(&ctx);
+        app.attach(ctx);
         crate::demo::populate(&mut app);
         app.frame_now = None;
         app.applied_proxy = crate::settings::ProxyConfig::Off;
@@ -29306,6 +29339,13 @@ mod tests {
             app.settings.volume,
             Waker::default(),
         );
+        app
+    }
+
+    #[test]
+    fn the_live_radio_owns_playback_until_spotify_plays() {
+        let ctx = egui::Context::default();
+        let mut app = offline_radio_app(&ctx);
 
         app.apply(Action::ToggleLiveRadio, &ctx);
         let now = app.now_playing().unwrap();
@@ -29335,6 +29375,50 @@ mod tests {
         );
         assert!(!app.live_radio.is_on());
         assert!(!app.now_playing().is_some_and(|now| now.live));
+        app.backend.shutdown();
+    }
+
+    /// The radio's song is its Spotify track once matched: the heart likes
+    /// that track, and is not offered before the match.
+    #[test]
+    fn the_radio_song_is_liked_as_its_spotify_match() {
+        let ctx = egui::Context::default();
+        let mut app = offline_radio_app(&ctx);
+        app.apply(Action::ToggleLiveRadio, &ctx);
+        app.live_radio.set_on_air("V:RGO", "OKAY");
+        app.refresh_frame_now();
+        let now = app.now_playing().unwrap();
+        assert!(now.live && !now.likeable());
+        assert!(app.now_playing_item().is_none(), "nothing to like yet");
+
+        app.live_radio.break_music().set_matched(
+            &crate::break_music::Seed {
+                artist: "V:RGO".into(),
+                title: "OKAY".into(),
+            },
+            crate::break_music::Matched {
+                uri: "spotify:track:okay".into(),
+                cover: crate::break_music::Cover::default(),
+            },
+        );
+        app.refresh_frame_now();
+        let now = app.now_playing().unwrap();
+        assert!(now.live && now.likeable());
+        assert_eq!(now.uri, "spotify:track:okay");
+        assert_eq!(now.id.as_deref(), Some("okay"));
+        assert_eq!(now.title, "OKAY");
+        assert!(
+            app.saved_pending.contains("spotify:track:okay"),
+            "whether it is liked already is asked"
+        );
+        assert_eq!(
+            app.now_playing_item().map(|item| item.uri().to_string()),
+            Some("spotify:track:okay".into())
+        );
+
+        app.apply(Action::ToggleSaved(now.uri), &ctx);
+        assert_eq!(app.is_saved("spotify:track:okay"), Some(true));
+        assert!(app.live_radio.is_on(), "liking leaves the radio playing");
         app.backend.shutdown();
     }
 

@@ -113,11 +113,24 @@ pub struct RadioState {
 }
 
 impl RadioState {
-    /// The bar's title and byline: the song and its artist, the break as
-    /// `ad_break`, or the station alone.
-    pub fn title_and_byline(&self, station: &Station, ad_break: &str) -> (String, String) {
+    /// The bar's title and byline: the song and its artist, the song the
+    /// break music plays through a break, the break as `ad_break` while it
+    /// plays none, or the station alone.
+    pub fn title_and_byline(
+        &self,
+        station: &Station,
+        ad_break: &str,
+        break_song: Option<&crate::break_music::BreakSong>,
+    ) -> (String, String) {
         if self.ad_break {
-            return (ad_break.to_string(), station.name.to_string());
+            return match break_song.cloned() {
+                Some(song) if !song.artist.is_empty() => (
+                    song.title,
+                    format!("{} \u{b7} {}", song.artist, station.name),
+                ),
+                Some(song) => (song.title, station.name.to_string()),
+                None => (ad_break.to_string(), station.name.to_string()),
+            };
         }
         match (self.song.is_empty(), self.artist.is_empty()) {
             (false, false) => (
@@ -142,17 +155,52 @@ pub struct RadioArt {
 }
 
 impl RadioState {
-    /// The song's album cover with the station's logo as its badge, once
-    /// Spotify has matched the song; the logo alone before then and through
-    /// a break.
-    pub fn art(&self, station: &Station, music: &crate::break_music::BreakMusic) -> RadioArt {
-        let seed = crate::break_music::Seed {
+    /// The song on show as Spotify has it: through a break the song the
+    /// break music plays, otherwise the station's song once Spotify has
+    /// matched it.
+    fn matched(
+        &self,
+        music: &crate::break_music::BreakMusic,
+        break_song: Option<&crate::break_music::BreakSong>,
+    ) -> Option<crate::break_music::Matched> {
+        if self.ad_break {
+            return break_song.map(|song| crate::break_music::Matched {
+                uri: song.uri.clone(),
+                cover: song.cover.clone(),
+            });
+        }
+        if self.song.is_empty() {
+            return None;
+        }
+        music.matched(&crate::break_music::Seed {
             artist: self.artist.clone(),
             title: self.song.clone(),
-        };
-        let cover = (!self.ad_break && !self.song.is_empty())
-            .then(|| music.cover(&seed))
-            .flatten()
+        })
+    }
+
+    /// The Spotify track of the song on show, to like or add to a playlist.
+    pub fn track(
+        &self,
+        music: &crate::break_music::BreakMusic,
+        break_song: Option<&crate::break_music::BreakSong>,
+    ) -> Option<String> {
+        self.matched(music, break_song)
+            .map(|matched| matched.uri)
+            .filter(|uri| uri.starts_with("spotify:track:"))
+    }
+
+    /// The song's album cover with the station's logo as its badge, once
+    /// Spotify has matched the song, and through a break the cover of the
+    /// song the break music plays; the logo alone otherwise.
+    pub fn art(
+        &self,
+        station: &Station,
+        music: &crate::break_music::BreakMusic,
+        break_song: Option<&crate::break_music::BreakSong>,
+    ) -> RadioArt {
+        let cover = self
+            .matched(music, break_song)
+            .map(|matched| matched.cover)
             .filter(|cover| cover.art_url.is_some() || cover.art_small.is_some());
         let logo = station.logo.to_string();
         match cover {
@@ -229,6 +277,14 @@ impl LiveRadio {
 
     pub fn is_on(&self) -> bool {
         self.state().on
+    }
+
+    /// Puts `song` by `artist` on air, as the station's cues would.
+    #[cfg(test)]
+    pub(crate) fn set_on_air(&self, artist: &str, song: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.artist = artist.to_string();
+        state.song = song.to_string();
     }
 
     pub fn volume(&self) -> u16 {
@@ -1008,6 +1064,56 @@ mod tests {
     /// The song's own cover shows once Spotify has matched it, with the
     /// station's logo on its corner; before then, and through a break, the
     /// logo alone.
+    /// The song on show is the Spotify track it was matched to, so it can
+    /// be liked: the station's song once matched, never another song's
+    /// match, and through a break the song the break music plays.
+    #[test]
+    fn the_song_on_air_is_its_spotify_track_once_matched() {
+        let music = crate::break_music::BreakMusic::default();
+        let mut state = RadioState {
+            artist: "V:RGO".into(),
+            song: "OKAY".into(),
+            ..RadioState::default()
+        };
+        assert_eq!(state.track(&music, None), None);
+
+        let matched = |uri: &str| crate::break_music::Matched {
+            uri: uri.into(),
+            cover: crate::break_music::Cover::default(),
+        };
+        music.set_matched(
+            &crate::break_music::Seed {
+                artist: "Someone Else".into(),
+                title: "OKAY".into(),
+            },
+            matched("spotify:track:other"),
+        );
+        assert_eq!(state.track(&music, None), None, "another song's match");
+
+        let seed = crate::break_music::Seed {
+            artist: state.artist.clone(),
+            title: state.song.clone(),
+        };
+        music.set_matched(&seed, matched("spotify:track:okay"));
+        assert_eq!(
+            state.track(&music, None).as_deref(),
+            Some("spotify:track:okay")
+        );
+
+        state.ad_break = true;
+        assert_eq!(state.track(&music, None), None, "a break with no music");
+        let break_song = crate::break_music::BreakSong {
+            uri: "spotify:track:dance".into(),
+            title: "Lose Yourself to Dance".into(),
+            artist: "Daft Punk".into(),
+            cover: crate::break_music::Cover::default(),
+        };
+        assert_eq!(
+            state.track(&music, Some(&break_song)).as_deref(),
+            Some("spotify:track:dance")
+        );
+    }
+
     #[test]
     fn the_song_on_air_shows_its_spotify_cover_badged_with_the_station() {
         let music = crate::break_music::BreakMusic::default();
@@ -1021,20 +1127,23 @@ mod tests {
             art_small: Some(RADIO_NOVA.logo.into()),
             badge: None,
         };
-        assert_eq!(state.art(&RADIO_NOVA, &music), logo_only);
+        assert_eq!(state.art(&RADIO_NOVA, &music, None), logo_only);
 
-        music.set_cover(
+        music.set_matched(
             &crate::break_music::Seed {
                 artist: state.artist.clone(),
                 title: state.song.clone(),
             },
-            crate::break_music::Cover {
-                art_url: Some("cover-640".into()),
-                art_small: Some("cover-64".into()),
+            crate::break_music::Matched {
+                uri: "spotify:track:system".into(),
+                cover: crate::break_music::Cover {
+                    art_url: Some("cover-640".into()),
+                    art_small: Some("cover-64".into()),
+                },
             },
         );
         assert_eq!(
-            state.art(&RADIO_NOVA, &music),
+            state.art(&RADIO_NOVA, &music, None),
             RadioArt {
                 art_url: Some("cover-640".into()),
                 art_small: Some("cover-64".into()),
@@ -1043,10 +1152,27 @@ mod tests {
         );
 
         state.ad_break = true;
-        assert_eq!(state.art(&RADIO_NOVA, &music), logo_only);
+        assert_eq!(state.art(&RADIO_NOVA, &music, None), logo_only);
+        let break_song = crate::break_music::BreakSong {
+            uri: "spotify:track:dance".into(),
+            title: "Lose Yourself to Dance".into(),
+            artist: "Daft Punk".into(),
+            cover: crate::break_music::Cover {
+                art_url: Some("break-640".into()),
+                art_small: Some("break-64".into()),
+            },
+        };
+        assert_eq!(
+            state.art(&RADIO_NOVA, &music, Some(&break_song)),
+            RadioArt {
+                art_url: Some("break-640".into()),
+                art_small: Some("break-64".into()),
+                badge: Some(RADIO_NOVA.logo.into()),
+            }
+        );
         state.ad_break = false;
         state.song = "The Next Song".into();
-        assert_eq!(state.art(&RADIO_NOVA, &music), logo_only);
+        assert_eq!(state.art(&RADIO_NOVA, &music, None), logo_only);
     }
 
     fn station_second() -> Vec<f64> {
@@ -1264,17 +1390,30 @@ mod tests {
             ..RadioState::default()
         };
         assert_eq!(
-            state.title_and_byline(&RADIO_NOVA, "Ad break"),
+            state.title_and_byline(&RADIO_NOVA, "Ad break", None),
             ("Breathe".into(), "Seeb, Neev \u{b7} Radio Nova".into())
         );
         state.ad_break = true;
         assert_eq!(
-            state.title_and_byline(&RADIO_NOVA, "Ad break"),
+            state.title_and_byline(&RADIO_NOVA, "Ad break", None),
             ("Ad break".into(), "Radio Nova".into())
+        );
+        let break_song = crate::break_music::BreakSong {
+            uri: "spotify:track:dance".into(),
+            title: "Lose Yourself to Dance".into(),
+            artist: "Daft Punk".into(),
+            cover: crate::break_music::Cover::default(),
+        };
+        assert_eq!(
+            state.title_and_byline(&RADIO_NOVA, "Ad break", Some(&break_song)),
+            (
+                "Lose Yourself to Dance".into(),
+                "Daft Punk \u{b7} Radio Nova".into()
+            )
         );
         let state = RadioState::default();
         assert_eq!(
-            state.title_and_byline(&RADIO_NOVA, "Ad break"),
+            state.title_and_byline(&RADIO_NOVA, "Ad break", None),
             ("Radio Nova".into(), String::new())
         );
     }

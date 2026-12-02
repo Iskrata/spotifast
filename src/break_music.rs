@@ -13,7 +13,8 @@
 //! break already played, is never played again (a radio starts with its
 //! own seed, which the station has just played). The first song is loaded
 //! paused, so a break starts with music at once. The song it finds also
-//! lends the radio its album cover ([`BreakMusic::cover`]).
+//! lends the radio its album cover and the Spotify track to like
+//! ([`BreakMusic::matched`]).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -48,11 +49,27 @@ pub struct Seed {
     pub title: String,
 }
 
-/// The album cover of the song the station has on air, as Spotify has it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A song's album cover, as Spotify has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cover {
     pub art_url: Option<String>,
     pub art_small: Option<String>,
+}
+
+/// The station's song as Spotify has it: the track and its cover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Matched {
+    pub uri: String,
+    pub cover: Cover,
+}
+
+/// The song a break is playing, for the interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreakSong {
+    pub uri: String,
+    pub title: String,
+    pub artist: String,
+    pub cover: Cover,
 }
 
 /// The break music shared by the radio's stream thread, the Spotify engine
@@ -61,8 +78,10 @@ pub struct BreakMusic {
     feed: Arc<Feed>,
     inner: Mutex<Inner>,
     seeds: watch::Sender<Option<Seed>>,
-    /// The latest seed's cover, once Spotify has matched its song.
-    cover: Mutex<Option<(Seed, Cover)>>,
+    /// The latest seed's song on Spotify, once matched.
+    matched: Mutex<Option<(Seed, Matched)>>,
+    /// Wakes the interface when the song a break plays changes.
+    waker: Mutex<Option<Waker>>,
 }
 
 #[derive(Default)]
@@ -81,6 +100,7 @@ struct Song {
     uri: SpotifyUri,
     title: String,
     artist: String,
+    cover: Cover,
 }
 
 impl Song {
@@ -217,7 +237,8 @@ impl Default for BreakMusic {
             feed: Arc::default(),
             inner: Mutex::default(),
             seeds: watch::Sender::new(None),
-            cover: Mutex::default(),
+            matched: Mutex::default(),
+            waker: Mutex::default(),
         }
     }
 }
@@ -243,7 +264,9 @@ impl BreakMusic {
             while let Some(event) = events.recv().await {
                 let Some(music) = music.upgrade() else { break };
                 match event {
-                    PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
+                    PlayerEvent::EndOfTrack { .. } => music.next_song(owner),
+                    PlayerEvent::Unavailable { track_id, .. } => {
+                        log::info!("break music: {track_id} is unavailable; skipping it");
                         music.next_song(owner);
                     }
                     _ => {}
@@ -281,6 +304,11 @@ impl BreakMusic {
 
     /// The radio put `seed` on air: choose the next break's music by it.
     pub fn seed(&self, seed: Seed) {
+        log::info!(
+            "break music: the station aired {} by {}",
+            seed.title,
+            seed.artist
+        );
         self.inner().history.air(seed.clone());
         self.seeds.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&seed);
@@ -289,18 +317,19 @@ impl BreakMusic {
         });
     }
 
-    /// The cover of `seed`'s song, when Spotify has matched it.
-    pub fn cover(&self, seed: &Seed) -> Option<Cover> {
-        self.cover
+    /// `seed`'s song on Spotify, when Spotify has matched it.
+    pub fn matched(&self, seed: &Seed) -> Option<Matched> {
+        self.matched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .filter(|(found, _)| found == seed)
-            .map(|(_, cover)| cover.clone())
+            .map(|(_, matched)| matched.clone())
     }
 
-    pub(crate) fn set_cover(&self, seed: &Seed, cover: Cover) {
-        *self.cover.lock().unwrap_or_else(PoisonError::into_inner) = Some((seed.clone(), cover));
+    pub(crate) fn set_matched(&self, seed: &Seed, matched: Matched) {
+        *self.matched.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((seed.clone(), matched));
     }
 
     /// Chooses the next break's songs again, after the station aired a song
@@ -316,8 +345,40 @@ impl BreakMusic {
         let playing = self.feed.is_open() && inner.player.as_ref().is_some_and(|p| p.loaded);
         let current = playing.then(|| inner.songs.front().cloned()).flatten();
         inner.songs = current.into_iter().chain(songs).collect();
+        log::info!(
+            "break music: {} songs ready for the next break{}",
+            inner.songs.len(),
+            inner
+                .songs
+                .front()
+                .map(|song| format!(", first {} by {}", song.title, song.artist))
+                .unwrap_or_default()
+        );
         if !playing {
             inner.load_first(self.feed.is_open());
+        }
+        drop(inner);
+        self.wake();
+    }
+
+    /// The song playing through the break now, if any.
+    pub fn playing(&self) -> Option<BreakSong> {
+        if !self.feed.is_open() {
+            return None;
+        }
+        let inner = self.inner();
+        inner.player.as_ref().filter(|player| player.loaded)?;
+        inner.songs.front().map(|song| BreakSong {
+            uri: song.uri.to_uri(),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            cover: song.cover.clone(),
+        })
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = &*self.waker.lock().unwrap_or_else(PoisonError::into_inner) {
+            waker.wake();
         }
     }
 
@@ -333,6 +394,8 @@ impl BreakMusic {
         }
         inner.songs.pop_front();
         inner.load_first(self.feed.is_open());
+        drop(inner);
+        self.wake();
     }
 
     /// A break started: the music plays into the feed.
@@ -340,14 +403,23 @@ impl BreakMusic {
         self.feed.open();
         // With no song loaded yet, the songs start as they are found.
         let mut inner = self.inner();
-        if let Some(attached) = &inner.player
-            && attached.loaded
-        {
-            attached.player.play();
-            if let Some(song) = inner.songs.front().cloned() {
-                inner.history.play(&song);
+        match &inner.player {
+            Some(attached) if attached.loaded => {
+                attached.player.play();
+                if let Some(song) = inner.songs.front().cloned() {
+                    log::info!(
+                        "break music: the break starts with {} by {}",
+                        song.title,
+                        song.artist
+                    );
+                    inner.history.play(&song);
+                }
             }
+            Some(_) => log::info!("break music: the break starts with no song chosen yet"),
+            None => log::info!("break music: the break starts without a Spotify session; silent"),
         }
+        drop(inner);
+        self.wake();
     }
 
     /// The break is over: the music pauses, and what it had sent is
@@ -359,6 +431,7 @@ impl BreakMusic {
         if let Some(attached) = &self.inner().player {
             attached.player.pause();
         }
+        self.wake();
     }
 
     /// Fills `out` with the music's next interleaved stereo samples, and
@@ -375,9 +448,10 @@ impl BreakMusic {
     }
 
     /// Chooses each seed's songs, the newest seed first, for as long as the
-    /// music is shared, and wakes `waker` when a seed's cover is found.
+    /// music is shared, and wakes `waker` when a seed's song is matched.
     /// Runs on the runtime.
     pub async fn choose_songs(self: Arc<Self>, api: Arc<ApiGateway>, waker: Waker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
         let mut seeds = self.seeds.subscribe();
         let music = Arc::downgrade(&self);
         drop(self);
@@ -386,11 +460,16 @@ impl BreakMusic {
                 continue;
             };
             let Some(session) = music.upgrade().and_then(|music| music.session()) else {
+                log::info!(
+                    "break music: no Spotify session yet to find songs like {} by {}",
+                    seed.title,
+                    seed.artist
+                );
                 continue;
             };
-            let on_spotify = |cover: Cover| {
+            let on_spotify = |matched: Matched| {
                 if let Some(music) = music.upgrade() {
-                    music.set_cover(&seed, cover);
+                    music.set_matched(&seed, matched);
                     waker.wake();
                 }
             };
@@ -433,6 +512,7 @@ impl Inner {
                 attached.player.load(song.uri.clone(), play, 0);
                 attached.loaded = true;
                 if play {
+                    log::info!("break music: playing {} by {}", song.title, song.artist);
                     self.history.play(song);
                 }
             }
@@ -446,12 +526,12 @@ impl Inner {
 
 /// The station's song on Spotify, when found, and the songs of Spotify's
 /// radio for it, or for its artist when Spotify does not have the song. The
-/// song's cover goes to `on_spotify` as soon as the song is found.
+/// song goes to `on_spotify` as soon as it is found.
 async fn similar_songs(
     api: &ApiGateway,
     session: &Session,
     seed: &Seed,
-    on_spotify: impl FnOnce(Cover),
+    on_spotify: impl FnOnce(Matched),
 ) -> anyhow::Result<(Option<String>, Vec<Song>)> {
     let client = api.client_for(Operation::CatalogSearch).await?;
     let query = format!("track:{} artist:{}", seed.title, seed.artist);
@@ -460,9 +540,12 @@ async fn similar_songs(
         .tracks
         .and_then(|tracks| tracks.items.into_iter().next());
     if let Some(track) = &track {
-        on_spotify(Cover {
-            art_url: track.image(640).map(str::to_string),
-            art_small: track.image(64).map(str::to_string),
+        on_spotify(Matched {
+            uri: track.uri.clone(),
+            cover: Cover {
+                art_url: track.image(640).map(str::to_string),
+                art_small: track.image(64).map(str::to_string),
+            },
         });
     }
     let found_uri = track.map(|track| track.uri);
@@ -484,6 +567,10 @@ async fn similar_songs(
         .filter_map(|track| {
             Some(Song {
                 uri: SpotifyUri::from_uri(&track.uri).ok()?,
+                cover: Cover {
+                    art_url: track.image(640).map(str::to_string),
+                    art_small: track.image(64).map(str::to_string),
+                },
                 artist: track
                     .artists
                     .into_iter()
@@ -630,6 +717,7 @@ mod tests {
             uri: SpotifyUri::from_uri(&format!("spotify:track:{:0>22}", id)).unwrap(),
             title: title.into(),
             artist: artist.into(),
+            cover: Cover::default(),
         }
     }
 

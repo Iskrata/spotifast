@@ -712,12 +712,38 @@ struct CueParameters {
     cue_title: String,
     #[serde(default)]
     track_artist_name: String,
+    /// When the cue went on air, in Unix milliseconds.
+    #[serde(default)]
+    cue_time_start: String,
+    /// How long it lasts, in seconds.
+    #[serde(default)]
+    cue_time_duration: String,
 }
 
-/// The cue an event announces, with its place in the stream.
-fn parse_cue(data: &str) -> Option<(u64, Cue)> {
+/// The cue an event announces, with its place in the stream. A cue over
+/// for longer than any break says nothing of what is on air: the sideband
+/// opens by replaying the station's last cue, however old (1 December
+/// 2026: a 40 second jingle from three hours before, through a show the
+/// station does not announce).
+fn parse_cue(data: &str, now_ms: u64) -> Option<(u64, Cue)> {
     let event: CueEvent = serde_json::from_str(data).ok()?;
     if event.kind != "onCuePoint" {
+        return None;
+    }
+    let start_ms = event.parameters.cue_time_start.trim().parse::<u64>();
+    let length_ms = event
+        .parameters
+        .cue_time_duration
+        .trim()
+        .parse::<f64>()
+        .map(|seconds| (seconds * 1000.0) as u64);
+    if let (Ok(start_ms), Ok(length_ms)) = (start_ms, length_ms)
+        && long_over(start_ms.saturating_add(length_ms), now_ms)
+    {
+        log::debug!(
+            "live radio: skipped a cue long over: {:?}",
+            event.parameters.cue_title
+        );
         return None;
     }
     let cue = match event.name.as_str() {
@@ -756,7 +782,7 @@ fn read_cues(
             data.push_str(part);
             data.push('\n');
         } else if line.trim().is_empty() && !data.is_empty() {
-            if let Some(cue) = parse_cue(&data)
+            if let Some(cue) = parse_cue(&data, unix_ms())
                 && repeated.take().is_none_or(|song| song != cue.1)
             {
                 log::debug!("live radio: cue {cue:?}");
@@ -801,11 +827,20 @@ fn now_playing(http: &reqwest::blocking::Client, mount: &str) -> Option<OnAir> {
         .and_then(reqwest::blocking::Response::error_for_status)
         .and_then(reqwest::blocking::Response::text)
         .ok()?;
-    let now_ms = std::time::SystemTime::now()
+    on_air(&body, unix_ms())
+}
+
+/// The time now, in Unix milliseconds, as Triton stamps its cues.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as u64;
-    on_air(&body, now_ms)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Something that ended at `end_ms` has been over for longer than any
+/// advert break: it says nothing of what is on air at `now_ms`.
+fn long_over(end_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(end_ms) > MAX_AD_BREAK.as_millis() as u64
 }
 
 /// Reads the answer's latest two announcements, newest first. The station
@@ -836,12 +871,12 @@ fn on_air(body: &str, now_ms: u64) -> Option<OnAir> {
         .next()
         .is_some_and(|before| before.song == latest.song);
     let overran = since > latest.length_ms.saturating_add(SEGUE.as_millis() as u64);
-    let over_for = if ended {
-        since
+    let end_ms = if ended {
+        latest.start_ms
     } else {
-        since.saturating_sub(latest.length_ms)
+        latest.start_ms.saturating_add(latest.length_ms)
     };
-    if over_for > MAX_AD_BREAK.as_millis() as u64 {
+    if long_over(end_ms, now_ms) {
         return None;
     }
     Some(OnAir {
@@ -982,11 +1017,17 @@ mod tests {
     const ADVERT: &str = "{\n\t\"type\" : \"onCuePoint\",\n\t\"name\" : \"ad\",\n\t\"timestamp\" : 2043658,\n\t\"parameters\" : {\n\t\t\"ad_count\" : \"1\",\n\t\t\"ad_type\" : \"insert\",\n\t\t\"cue_id\" : \"27a53978-ddff-4c0d-ad69-5a3abe77e2a8\",\n\t\t\"cue_time_duration\" : \"4.9633\",\n\t\t\"cue_time_start\" : \"1792145907857\",\n\t\t\"cue_title\" : \"AD_INSERTION\"\n\t}\n}\n";
     const SONG: &str = "{\n\t\"type\" : \"onCuePoint\",\n\t\"name\" : \"track\",\n\t\"timestamp\" : 1620451,\n\t\"parameters\" : {\n\t\t\"cue_id\" : \"e2bfaa06-4915-47e9-857d-832a76dbedb0\",\n\t\t\"cue_time_duration\" : \"227.3176\",\n\t\t\"cue_time_start\" : \"1792145484562\",\n\t\t\"cue_title\" : \"All I Want\",\n\t\t\"program_id\" : \"F3139\",\n\t\t\"track_artist_name\" : \"Chus &amp; Ceballos, Astrid Suryanto\"\n\t}\n}\n";
 
+    /// A moment while `ADVERT` and `SONG` were on air, in Unix milliseconds.
+    const AIRED: u64 = 1_792_145_910_000;
+    /// The event the sideband opened with on 1 December 2026 at 23:03: the
+    /// station's last cue, a jingle from 20:04.
+    const REPLAYED_JINGLE: &str = "{\n\t\"type\" : \"onCuePoint\",\n\t\"name\" : \"track\",\n\t\"timestamp\" : 0,\n\t\"parameters\" : {\n\t\t\"cue_id\" : \"196aa3f4-2747-4524-a756-30b9b6f05402\",\n\t\t\"cue_time_duration\" : \"40.7288\",\n\t\t\"cue_time_start\" : \"1796148296352\",\n\t\t\"cue_title\" : \"Just listen!\",\n\t\t\"program_id\" : \"\",\n\t\t\"track_artist_name\" : \"Radio NOVA\"\n\t}\n}\n";
+
     #[test]
     fn sideband_cues_name_songs_and_adverts_at_their_place_in_the_stream() {
-        assert_eq!(parse_cue(ADVERT), Some((2_043_658, Cue::Advert)));
+        assert_eq!(parse_cue(ADVERT, AIRED), Some((2_043_658, Cue::Advert)));
         assert_eq!(
-            parse_cue(SONG),
+            parse_cue(SONG, AIRED),
             Some((
                 1_620_451,
                 Cue::Song {
@@ -996,9 +1037,33 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse_cue("{\"type\":\"onMetaData\",\"name\":\"x\",\"timestamp\":1}"),
+            parse_cue(
+                "{\"type\":\"onMetaData\",\"name\":\"x\",\"timestamp\":1}",
+                AIRED
+            ),
             None
         );
+    }
+
+    #[test]
+    fn a_cue_replayed_hours_after_it_aired_says_nothing_of_what_is_on_air() {
+        let start = 1_796_148_296_352;
+        let jingle = Cue::Song {
+            artist: "Radio NOVA".into(),
+            title: "Just listen!".into(),
+        };
+        assert_eq!(parse_cue(REPLAYED_JINGLE, 1_796_158_999_000), None);
+        // Inside a break's length after its end, it is still news.
+        assert_eq!(
+            parse_cue(REPLAYED_JINGLE, start + 40_729 + 7 * 60_000),
+            Some((0, jingle))
+        );
+        // A cue without its times is taken as it comes.
+        assert!(parse_cue(
+            "{\"type\":\"onCuePoint\",\"name\":\"track\",\"timestamp\":0,\"parameters\":{\"cue_title\":\"Song\"}}",
+            u64::MAX
+        )
+        .is_some());
     }
 
     #[test]
@@ -1036,7 +1101,7 @@ mod tests {
         radio.apply(Cue::Advert);
         assert!(state.lock().unwrap().ad_break);
         assert_eq!(radio.break_music.seeded(), None);
-        radio.apply(parse_cue(SONG).unwrap().1);
+        radio.apply(parse_cue(SONG, AIRED).unwrap().1);
         let state = state.lock().unwrap();
         assert!(!state.ad_break);
         assert_eq!(state.song, "All I Want");
